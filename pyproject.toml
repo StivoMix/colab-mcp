@@ -1,7 +1,7 @@
 [project]
 name = "colab-mcp"
-version = "1.0.1"
-description = "An MCP server for Colab"
+version = "2.0.0"
+description = "MCP server that runs code on Google Colab runtimes headlessly (no browser tab needed)"
 readme = "README.md"
 authors = [
     { name = "Tyler Pirtle", email = "rtp@google.com" },
@@ -11,13 +11,13 @@ requires-python = ">=3.13"
 dependencies = [
     "anyio>=4.5",
     "fastmcp==2.14.5",
-    "mcp[cli]>=1.20.0",
+    "google-auth>=2.30",
+    "google-auth-oauthlib>=1.2",
+    "httpx>=0.27",
+    "nbformat>=5.10",
     "pydantic>=2.12.3,<3.0.0",
     "requests>=2.32.5",
     "websockets>=15.0.1",
-    "requests-oauth2client>=0.4.0",
-    "google-auth-oauthlib>=0.7.0",
-    "jupyter-kernel-client>=0.9.0",
 ]
 
 [project.scripts]
@@ -31,7 +31,6 @@ build-backend = "hatchling.build"
 dev = [
     "coverage>=7.13.1",
     "fastmcp==2.14.5",
-    "jupyter-kernel-client",
     "pytest>=8.4.2",
     "pytest-asyncio>=1.2.0",
     "pytest-cov>=7.0.0",
@@ -41,10 +40,10 @@ commit = [
     "pre-commit>=4.3.0",
 ]
 
-# For local development with the jupyter-kernel-client, uncomment this
-# [tool.uv.sources]
-# jupyter-kernel-client = { path = "../jupyter-kernel-client", editable = true }
-
-
 [[tool.uv.index]]
 url = "https://pypi.org/simple"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+python_files = ["*_test.py"]
