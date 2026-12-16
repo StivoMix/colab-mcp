@@ -6,6 +6,9 @@ All state lives in one folder (default ~/.colab-mcp, override with COLAB_MCP_HOM
     token.json           cached login (created by `colab-mcp login`)
     state.json           the runtime this server is using, so restarts reconnect to it
     logs/                one log file per server run
+    executions/          recent executions and their output, so a restart loses nothing
+    sessions/            kernel session ids, for picking running code back up
+    secrets.env          optional NAME=value lines for the `set_env` tool
     notebooks/           default location for notebooks created without a path
 """
 
@@ -66,6 +69,10 @@ class Settings:
         default_factory=lambda: _env_int("COLAB_MCP_LOGIN_TIMEOUT", 300)
     )
 
+    # Longest any tool call blocks. MCP clients give up after a few minutes and then kill
+    # the server, so long waits are always handed back as "still running".
+    max_wait: int = field(default_factory=lambda: _env_int("COLAB_MCP_MAX_WAIT", 50))
+
     # Base folder for relative notebook paths (Claude Desktop's working dir is not useful).
     workdir: Path = field(
         default_factory=lambda: Path(
@@ -73,6 +80,7 @@ class Settings:
         ).expanduser()
     )
 
+    state_file: str = "state.json"
     colab_api: str = "https://colaboratory.googleapis.com"
     colab_gapi: str = "https://colab.pa.googleapis.com"
 
@@ -87,8 +95,13 @@ class Settings:
         return self.home / "token.json"
 
     @property
+    def secrets_path(self) -> Path:
+        """NAME=value lines that `set_env` may read without the value entering the chat."""
+        return self.home / "secrets.env"
+
+    @property
     def state_path(self) -> Path:
-        return self.home / "state.json"
+        return self.home / self.state_file
 
     @property
     def log_dir(self) -> Path:

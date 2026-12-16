@@ -7,20 +7,23 @@ messaging protocol, exec()-ing code in-process with stdout captured.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
 import datetime as dt
 import io
 import json
+import re
 import traceback
 import uuid
-from http import HTTPStatus
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 PNG_1PX = base64.b64encode(
@@ -31,45 +34,234 @@ PNG_1PX = base64.b64encode(
 ).decode()
 
 
+class FakeKernel:
+    """Runs requests one at a time and, like Jupyter, buffers a session's messages while
+    its websocket is gone and replays them when the same session id reconnects."""
+
+    def __init__(self, server: "FakeJupyter", path: str):
+        self.server = server
+        self.path = path
+        self.id = uuid.uuid4().hex
+        self.ns: dict[str, Any] = {}
+        self.count = 0
+        self.state = "idle"
+        self.sockets: dict[str, ServerConnection] = {}
+        self.buffers: dict[str, list[str]] = {}
+        self.requests: asyncio.Queue = asyncio.Queue()
+        self.stdin: asyncio.Queue = asyncio.Queue()
+        self.running: asyncio.Task | None = None
+        self.worker = asyncio.create_task(self.work())
+
+    def model(self) -> dict[str, Any]:
+        now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"id": self.id, "execution_state": self.state, "last_activity": now}
+
+    async def send(self, parent, msg_type, content, channel="iopub", metadata=None):
+        session = parent["header"]["session"]
+        data = json.dumps(
+            {
+                "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type},
+                "parent_header": parent["header"],
+                "metadata": metadata or {},
+                "content": content,
+                "channel": channel,
+                "msg_type": msg_type,
+            }
+        )
+        try:
+            await self.sockets[session].send(data)
+        except (KeyError, ConnectionClosed):
+            if self.server.buffering:
+                self.buffers.setdefault(session, []).append(data)
+
+    async def work(self):
+        while True:
+            msg = await self.requests.get()
+            self.state = "busy"
+            self.running = asyncio.create_task(self.execute(msg))
+            await asyncio.wait({self.running})
+            self.running = None
+            if self.requests.empty():
+                self.state = "idle"
+
+    async def execute(self, msg):
+        code = msg["content"]["code"]
+        await self.send(msg, "status", {"execution_state": "busy"})
+        status = "ok"
+        if msg["content"]["silent"]:
+            self.server.silent.append(code)
+        else:
+            self.count += 1
+            await self.send(
+                msg, "execute_input", {"code": code, "execution_count": self.count}
+            )
+            self.server.executed.append(code)
+            try:
+                await self.run(msg, code)
+            except asyncio.CancelledError:
+                status = "error"
+                await self.error(msg, "KeyboardInterrupt", "", ["KeyboardInterrupt"])
+            except Exception as e:
+                status = "error"
+                tb = [f"\x1b[0;31m{x}\x1b[0m" for x in traceback.format_exception(e)]
+                await self.error(msg, type(e).__name__, str(e), tb)
+        await self.send(
+            msg,
+            "execute_reply",
+            {"status": status, "execution_count": self.count},
+            channel="shell",
+        )
+        await self.send(msg, "status", {"execution_state": "idle"})
+
+    async def error(self, msg, ename, evalue, tb):
+        await self.send(
+            msg, "error", {"ename": ename, "evalue": evalue, "traceback": tb}
+        )
+
+    async def text(self, msg, text, name="stdout"):
+        await self.send(msg, "stream", {"name": name, "text": text})
+
+    async def colab_request(self, msg, kind, blocking):
+        meta = {"colab_request_type": kind}
+        if blocking:
+            meta["colab_msg_id"] = 7
+        await self.send(msg, "colab_request", {"request": {}}, metadata=meta)
+        if blocking:
+            reply = await self.stdin.get()
+            assert reply["type"] == "colab_reply" and reply["colab_msg_id"] == 7
+            if "error" in reply:
+                raise RuntimeError(f"MessageError: {reply['error']}")
+
+    async def run(self, msg, code):
+        word, _, arg = code.partition(" ")
+        if "@@colab-mcp@@" in code:
+            await self.text(msg, self.server.helper(code) + "\n")
+        elif word == "SLEEP":
+            await asyncio.sleep(float(arg))
+            await self.text(msg, "woke up\n")
+        elif word == "TICK":  # one line every 0.1s
+            for i in range(int(arg)):
+                await self.text(msg, f"tick {i}\n")
+                await asyncio.sleep(0.1)
+        elif code == "PLOT":
+            await self.send(
+                msg,
+                "display_data",
+                {"data": {"image/png": PNG_1PX, "text/plain": "<Figure>"}},
+            )
+        elif code == "!ls":
+            await self.colab_request(msg, "cell_display_stdin", blocking=False)
+            await self.text(msg, "sample_data\n")
+            await self.colab_request(msg, "cell_remove_stdin", blocking=False)
+        elif code == "DRIVE":
+            await self.colab_request(msg, "request_auth", blocking=True)
+        elif code == "CRASH":
+            await self.send(msg, "status", {"execution_state": "restarting"})
+        else:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                try:
+                    result = eval(compile(code, "<cell>", "eval"), self.ns)
+                except SyntaxError:
+                    exec(compile(code, "<cell>", "exec"), self.ns)
+                    result = None
+            if buf.getvalue():
+                await self.text(msg, buf.getvalue())
+            if result is not None:
+                await self.send(
+                    msg,
+                    "execute_result",
+                    {
+                        "data": {"text/plain": repr(result)},
+                        "metadata": {},
+                        "execution_count": self.count,
+                    },
+                )
+
+
 class FakeJupyter:
     def __init__(self, token: str = "proxy-token"):
         self.token = token
         self.port = 0
-        self.kernels: dict[str, dict[str, Any]] = {}
-        self.sessions: list[dict[str, Any]] = []
+        self.kernels: dict[str, FakeKernel] = {}
         self.files: dict[str, bytes] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.env: dict[str, str] = {}
+        self.executed: list[str] = []
+        self.silent: list[str] = []
+        self.buffering = True
         self.interrupts = 0
-        self.restarts = 0
         self._server = None
-        self._ns: dict[str, Any] = {}
-        self._count = 0
-        self._running: asyncio.Task | None = None
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def _json(self, status: int, body: Any) -> Response:
-        data = json.dumps(body).encode()
-        return Response(
-            status,
-            HTTPStatus(status).phrase,
-            Headers(
-                [
-                    ("Content-Type", "application/json"),
-                    ("Content-Length", str(len(data))),
-                ]
-            ),
-            data,
-        )
+    @property
+    def main(self) -> FakeKernel:
+        return next(k for k in self.kernels.values() if "ops" not in k.path)
+
+    def drop_connections(self) -> None:
+        """Cut every websocket without a goodbye, like a network failure."""
+        for k in self.kernels.values():
+            for ws in list(k.sockets.values()):
+                ws.transport.abort()
+
+    def helper(self, code: str) -> str:
+        """Stand-in for vm_helper.py, which needs Linux."""
+        call = code.splitlines()[-1]
+        fn = re.search(r"_ns\['(\w+)'\]", call).group(1)
+        raw = call.split(".loads(", 1)[1].rsplit("))))", 1)[0]
+        kw = json.loads(ast.literal_eval(raw))
+        job = self.jobs.get(kw.get("job_id"))
+        result: Any = job
+        if fn == "start_job":
+            self.jobs[kw["job_id"]] = result = {
+                "job_id": kw["job_id"],
+                "command": kw["command"],
+                "status": "running" if "long" in kw["command"] else "exited",
+                "exit_code": None if "long" in kw["command"] else 3,
+                "elapsed": 1.0,
+                "log": "/root/out.log",
+                "stdout": "epoch 1",
+                "stderr": "a warning" if kw["split_stderr"] else "",
+                "truncated": False,
+            }
+        elif fn == "list_jobs":
+            result = list(self.jobs.values())
+        elif fn == "stop_job" and job:
+            job["status"] = "stopped"
+        elif fn == "set_env":
+            self.env.update(kw["values"])
+            result = sorted(self.env)
+        elif fn == "hardware":
+            result = "GPU: none"
+        return "@@colab-mcp@@" + json.dumps(result)
 
     def _process_request(self, conn: ServerConnection, req: Request):
         if req.headers.get("X-Colab-Runtime-Proxy-Token") != self.token:
-            return self._json(403, {"message": "bad token"})
-        path = req.path.split("?")[0]
-        if path.endswith("/channels"):
-            return None  # websocket upgrade
-        return self._json(404, {"message": f"use the httpx transport for {path}"})
+            return Response(403, "Forbidden", Headers([]), b"bad token")
+        return None
+
+    async def _handler(self, ws: ServerConnection):
+        url = urlsplit(ws.request.path)
+        kernel = self.kernels[url.path.split("/")[3]]
+        session = parse_qs(url.query)["session_id"][0]
+        for data in kernel.buffers.pop(session, []):
+            await ws.send(data)
+        kernel.sockets[session] = ws
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg["header"]["msg_type"] == "execute_request":
+                    kernel.requests.put_nowait(msg)
+                elif msg["header"]["msg_type"] == "input_reply":
+                    kernel.stdin.put_nowait(msg["content"]["value"])
+        except ConnectionClosed:
+            pass
+        finally:
+            if kernel.sockets.get(session) is ws:
+                del kernel.sockets[session]
 
     # REST is served through an httpx transport (websockets' process_request can't read bodies)
     def transport(self) -> httpx.MockTransport:
@@ -77,181 +269,61 @@ class FakeJupyter:
             if req.headers.get("X-Colab-Runtime-Proxy-Token") != self.token:
                 return httpx.Response(403, json={"message": "bad token"})
             path = req.url.path
-            if path == "/api/sessions" and req.method == "GET":
-                return httpx.Response(200, json=self.sessions)
-            if path == "/api/sessions" and req.method == "POST":
-                body = json.loads(req.content)
-                kid = uuid.uuid4().hex
-                self.kernels[kid] = {"id": kid}
-                self.sessions.append({"path": body["path"], "kernel": {"id": kid}})
-                return httpx.Response(201, json={"kernel": {"id": kid}})
+            if path == "/api/sessions":
+                if req.method == "POST":
+                    k = FakeKernel(self, json.loads(req.content)["path"])
+                    self.kernels[k.id] = k
+                    return httpx.Response(201, json={"kernel": k.model()})
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"path": k.path, "kernel": k.model()}
+                        for k in self.kernels.values()
+                    ],
+                )
             if path.startswith("/api/kernels/"):
                 parts = path.split("/")
-                kid = parts[3]
-                if kid not in self.kernels:
+                k = self.kernels.get(parts[3])
+                if k is None:
                     return httpx.Response(404, json={"message": "no kernel"})
-                if len(parts) == 4:
-                    return httpx.Response(200, json=self.kernels[kid])
-                if parts[4] == "interrupt":
+                if parts[4:] == ["interrupt"]:
                     self.interrupts += 1
-                    if self._running:
-                        self._running.cancel()
+                    if k.running:
+                        k.running.cancel()
                     return httpx.Response(204)
-                if parts[4] == "restart":
-                    self.restarts += 1
-                    self._ns.clear()
-                    return httpx.Response(200, json=self.kernels[kid])
+                if parts[4:] == ["restart"]:
+                    k.ns.clear()
+                    if k.running:
+                        k.running.cancel()
+                return httpx.Response(200, json=k.model())
             if path.startswith("/api/contents"):
-                rel = path[len("/api/contents") :].strip("/")
-                if req.method == "GET":
-                    if rel in ("", "content") or any(
-                        f.startswith(rel + "/") for f in self.files
-                    ):
-                        prefix = (rel + "/") if rel else ""
-                        content = [
-                            {
-                                "name": f.split("/")[-1],
-                                "path": f,
-                                "type": "file",
-                                "size": len(b),
-                            }
-                            for f, b in self.files.items()
-                            if f.startswith(prefix)
-                        ]
-                        return httpx.Response(
-                            200, json={"type": "directory", "content": content}
-                        )
-                    if rel in self.files:
-                        return httpx.Response(
-                            200,
-                            json={
-                                "type": "file",
-                                "format": "base64",
-                                "content": base64.b64encode(self.files[rel]).decode(),
-                            },
-                        )
-                    return httpx.Response(404, json={"message": "nope"})
-                if req.method == "PUT":
-                    body = json.loads(req.content)
-                    if body["type"] == "file":
-                        self.files[rel] = base64.b64decode(body["content"])
-                    return httpx.Response(201, json={"path": rel})
-                if req.method == "DELETE":
-                    if rel in self.files:
-                        del self.files[rel]
-                        return httpx.Response(204)
-                    return httpx.Response(404)
-            if path == "/api/colab/resources":
-                return httpx.Response(200, json={"memory": {}})
-            return httpx.Response(
-                404, json={"message": f"unhandled {req.method} {path}"}
-            )
+                return self._contents(req, path[len("/api/contents") :].strip("/"))
+            return httpx.Response(404, json={"message": f"unhandled {path}"})
 
         return httpx.MockTransport(handler)
 
-    async def _send(self, ws, parent, msg_type, content, channel="iopub"):
-        await ws.send(
-            json.dumps(
-                {
-                    "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type},
-                    "parent_header": parent["header"],
-                    "metadata": {},
-                    "content": content,
-                    "channel": channel,
-                    "msg_type": msg_type,
-                }
-            )
-        )
-
-    async def _execute(self, ws, msg):
-        code = msg["content"]["code"]
-        self._count += 1
-        n = self._count
-        await self._send(ws, msg, "status", {"execution_state": "busy"})
-        await self._send(ws, msg, "execute_input", {"code": code, "execution_count": n})
-        status = "ok"
-        try:
-            if code.startswith("SLEEP "):
-                await asyncio.sleep(float(code.split()[1]))
-                await self._send(
-                    ws, msg, "stream", {"name": "stdout", "text": "woke up\n"}
+    def _contents(self, req: httpx.Request, rel: str) -> httpx.Response:
+        if req.method == "GET":
+            if rel in self.files:
+                data = base64.b64encode(self.files[rel]).decode()
+                return httpx.Response(
+                    200, json={"type": "file", "format": "base64", "content": data}
                 )
-            elif code == "PLOT":
-                await self._send(
-                    ws,
-                    msg,
-                    "display_data",
-                    {
-                        "data": {"image/png": PNG_1PX, "text/plain": "<Figure>"},
-                        "metadata": {},
-                    },
-                )
-            elif code == "DRIVE":
-                await self._send(ws, msg, "colab_request", {"request": "auth"})
-                await asyncio.sleep(30)
-            else:
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    try:
-                        result = eval(compile(code, "<cell>", "eval"), self._ns)
-                    except SyntaxError:
-                        exec(compile(code, "<cell>", "exec"), self._ns)
-                        result = None
-                if buf.getvalue():
-                    await self._send(
-                        ws, msg, "stream", {"name": "stdout", "text": buf.getvalue()}
-                    )
-                if result is not None:
-                    await self._send(
-                        ws,
-                        msg,
-                        "execute_result",
-                        {
-                            "data": {"text/plain": repr(result)},
-                            "metadata": {},
-                            "execution_count": n,
-                        },
-                    )
-        except asyncio.CancelledError:
-            status = "error"
-            await self._send(
-                ws,
-                msg,
-                "error",
-                {
-                    "ename": "KeyboardInterrupt",
-                    "evalue": "",
-                    "traceback": ["\x1b[31mKeyboardInterrupt\x1b[0m"],
-                },
-            )
-        except Exception as e:
-            status = "error"
-            tb = [
-                "\x1b[0;31m" + line + "\x1b[0m"
-                for line in traceback.format_exception(e)
+            prefix = f"{rel}/" if rel else ""
+            inside = {f: b for f, b in self.files.items() if f.startswith(prefix)}
+            if not inside and rel not in ("", "content"):
+                return httpx.Response(404, json={"message": "nope"})
+            content = [
+                {"name": f.split("/")[-1], "path": f, "type": "file", "size": len(b)}
+                for f, b in inside.items()
             ]
-            await self._send(
-                ws,
-                msg,
-                "error",
-                {"ename": type(e).__name__, "evalue": str(e), "traceback": tb},
-            )
-        await self._send(
-            ws,
-            msg,
-            "execute_reply",
-            {"status": status, "execution_count": n},
-            channel="shell",
-        )
-        await self._send(ws, msg, "status", {"execution_state": "idle"})
-
-    async def _handler(self, ws: ServerConnection):
-        async for raw in ws:
-            msg = json.loads(raw)
-            if msg["header"]["msg_type"] == "execute_request":
-                self._running = asyncio.create_task(self._execute(ws, msg))
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(self._running)
+            return httpx.Response(200, json={"type": "directory", "content": content})
+        if req.method == "PUT":
+            body = json.loads(req.content)
+            if body["type"] == "file":
+                self.files[rel] = base64.b64decode(body["content"])
+            return httpx.Response(201, json={"path": rel})
+        return httpx.Response(204 if self.files.pop(rel, None) is not None else 404)
 
     async def __aenter__(self):
         self._server = await serve(
@@ -261,6 +333,10 @@ class FakeJupyter:
         return self
 
     async def __aexit__(self, *exc):
+        for k in self.kernels.values():
+            k.worker.cancel()
+            if k.running:
+                k.running.cancel()
         self._server.close()
         await self._server.wait_closed()
 
@@ -383,9 +459,7 @@ class FakeColabApi:
                     },
                 )
             if path == "/v1beta/subscription":
-                return httpx.Response(
-                    200, json={"subscriptionTier": "SUBSCRIPTION_TIER_FREE"}
-                )
+                return httpx.Response(200, json={"tier": "SUBSCRIPTION_TIER_FREE"})
             return httpx.Response(
                 404, json={"error": {"code": 404, "message": f"unhandled {path}"}}
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import re
 from typing import Any
 
@@ -22,9 +23,21 @@ def _collapse_cr(text: str) -> str:
     out = []
     for line in text.split("\n"):
         if "\r" in line:
-            parts = [p for p in line.split("\r") if p]
+            parts = [p for p in line.split("\r") if p.strip()]
             line = parts[-1] if parts else ""
         out.append(line)
+    return _collapse_repeats(out)
+
+
+def _collapse_repeats(lines: list[str]) -> str:
+    """Fold runs of 3+ identical lines (e.g. the same warning every step)."""
+    out: list[str] = []
+    for line, run in itertools.groupby(lines):
+        count = len(list(run))
+        if count > 2 and line.strip():
+            out += [line, f"[previous line repeated {count - 1} more times]"]
+        else:
+            out += [line] * count
     return "\n".join(out)
 
 
@@ -88,3 +101,8 @@ def error_summary(outputs: list[dict[str, Any]]) -> str | None:
         if out.get("output_type") == "error":
             return f"{out.get('ename')}: {strip_ansi(str(out.get('evalue')))}"
     return None
+
+
+def last_lines(outputs: list[dict[str, Any]], n: int) -> list[str]:
+    rows = [r for r in outputs_to_text(outputs).splitlines() if r.strip()]
+    return [r[:300] for r in rows[-n:]]

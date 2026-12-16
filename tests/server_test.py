@@ -54,8 +54,8 @@ def text(result) -> str:
     return "\n".join(c.text for c in result.content if c.type == "text")
 
 
-async def call(c, name, **args):
-    return await c.call_tool(name, args, raise_on_error=False)
+async def call(c, tool, /, **args):
+    return await c.call_tool(tool, args, raise_on_error=False)
 
 
 async def test_notebook_flow_runs_cells_on_auto_started_runtime(
@@ -127,7 +127,7 @@ async def test_long_running_code_returns_and_can_be_awaited(tmp_path, colab, jup
         r = await call(c, "execute_code", code="SLEEP 1.5", timeout=1)
         t = text(r)
         assert "STILL RUNNING" in t
-        ex_id = t.split("execution_id=")[1].split(")")[0]
+        ex_id = t.split("execution_id=")[1].split(".")[0]
         r = await call(c, "wait_for_execution", execution_id=ex_id, timeout=10)
         assert "finished OK" in text(r) and "woke up" in text(r)
 
@@ -136,7 +136,7 @@ async def test_interrupt_stops_running_code(tmp_path, colab, jupyter):
     mcp, app = make_server(tmp_path, colab, jupyter)
     async with Client(mcp) as c:
         r = await call(c, "execute_code", code="SLEEP 30", timeout=1)
-        ex_id = text(r).split("execution_id=")[1].split(")")[0]
+        ex_id = text(r).split("execution_id=")[1].split(".")[0]
         r = await call(c, "interrupt_kernel")
         assert not r.is_error
         r = await call(c, "wait_for_execution", execution_id=ex_id, timeout=10)
@@ -151,13 +151,15 @@ async def test_plots_come_back_as_images(tmp_path, colab, jupyter):
         assert any(c.type == "image" for c in r.content)
 
 
-async def test_browser_only_features_are_explained(tmp_path, colab, jupyter):
+async def test_browser_only_features_fail_fast_with_an_explanation(
+    tmp_path, colab, jupyter
+):
     mcp, app = make_server(tmp_path, colab, jupyter)
     async with Client(mcp) as c:
-        r = await call(c, "execute_code", code="DRIVE", timeout=20)
-        t = text(r)
-        assert "drive.mount()" in t and "interrupted" in t
-        assert jupyter.interrupts == 1
+        t = text(await call(c, "execute_code", code="DRIVE", timeout=10))
+        assert "FAILED" in t and "needs the Colab web page" in t
+        assert t.count("NOTE:") == 1 and "set_env" in t
+        assert jupyter.interrupts == 0  # answered, not killed
 
 
 async def test_change_runtime_type_and_eligibility(tmp_path, colab, jupyter):

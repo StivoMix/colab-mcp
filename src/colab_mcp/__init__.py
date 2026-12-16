@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import datetime
 import logging
 import sys
@@ -53,6 +54,7 @@ async def _doctor(settings: Settings, start: bool) -> int:
     from colab_mcp.api import ColabApi
     from colab_mcp.auth import AuthManager
     from colab_mcp.errors import ColabMCPError
+    from colab_mcp.kernel import Execution
     from colab_mcp.runtime import RuntimeManager
 
     auth = AuthManager(settings)
@@ -87,14 +89,17 @@ async def _doctor(settings: Settings, start: bool) -> int:
             _say(False, str(e))
             return 1
         if start:
-            rm = RuntimeManager(settings, auth, api)
+            # separate state: the test runtime is deleted afterwards, the one in use must not be
+            test = dataclasses.replace(settings, state_file="doctor-state.json")
+            rm = RuntimeManager(test, auth, api)
             try:
                 _say(None, "Starting a CPU runtime (up to ~3 min)...")
                 await rm.ensure_ready(accelerator="NONE", interactive=False)
                 _say(True, "Runtime up and kernel connected")
-                ex = await rm.execute(
-                    "import sys; print('python', sys.version.split()[0], 'on Colab')"
+                ex = Execution(
+                    code="import sys; print('python', sys.version.split()[0], 'on Colab')"
                 )
+                await rm.submit(ex)
                 await asyncio.wait_for(ex.done.wait(), 120)
                 from colab_mcp.outputs import outputs_to_text
 

@@ -11,10 +11,12 @@ You don't need a browser tab or a "Connect" button.
   it in VS Code, Jupyter or Colab.
 - **Gives readable errors.** Every failure says which stage broke (`[auth]`, `[colab-api]`,
   `[runtime]`, `[kernel]`, `[notebook]`, `[files]`) and **how to fix it**. You never get a bare `false`.
-- **Handles long jobs.** Training runs keep going after a tool call times out. Poll them with
-  `wait_for_execution` and stop them with `interrupt_kernel`.
-- **Survives restarts.** If Claude restarts, the server reconnects to the same runtime, so your
-  variables are still there.
+- **Handles long jobs.** `run_background` starts training as a separate process with its own log.
+  No tool call blocks for more than about a minute: longer work carries on and you get an id to poll.
+- **Survives restarts.** If Claude or the server dies, the next `status` call reconnects to the same
+  runtime and picks up running code, jobs and their output. Nothing has to be re-run.
+- **Shows what is going on.** `status` lists what is running, for how long, its latest output, and
+  what is queued behind it. You can cancel one item without touching the rest.
 
 It uses the same public Colab API (`colaboratory.googleapis.com`) as Google's official Colab VS
 Code extension.
@@ -24,9 +26,10 @@ Code extension.
 | Area | Tools |
 |---|---|
 | Setup / diagnostics | `status`, `login`, `logout`, `setup_help` |
-| Runtime | `start_runtime`, `change_runtime_type`, `stop_runtime`, `list_runtime_types`, `list_runtimes`, `runtime_info`, `restart_kernel`, `interrupt_kernel` |
+| Runtime | `start_runtime`, `change_runtime_type`, `stop_runtime`, `list_runtime_types`, `list_runtimes`, `attach_runtime`, `runtime_info`, `set_env`, `restart_kernel`, `interrupt_kernel` |
 | Notebook | `open_notebook`, `list_cells`, `get_cell`, `add_cell`, `edit_cell`, `replace_in_cell`, `delete_cell`, `move_cell`, `run_cell`, `run_cells`, `clear_outputs` |
-| Code | `execute_code` (scratch, not saved to the notebook), `wait_for_execution` |
+| Code | `execute_code` (scratch, not saved to the notebook), `wait_for_execution`, `list_executions`, `cancel_execution` |
+| Shell and jobs | `run_shell`, `run_background`, `job_status`, `list_jobs`, `stop_job` |
 | Files on the VM | `upload_file`, `download_file`, `list_runtime_files`, `delete_runtime_file` |
 
 ## One-time setup (about 5 minutes)
@@ -90,6 +93,17 @@ Edit `claude_desktop_config.json` (Settings → Developer → Edit Config):
 Set `COLAB_MCP_WORKDIR` for Claude Desktop. Relative notebook paths resolve against it, because
 Desktop's own working directory isn't a useful place for notebooks.
 
+## Secrets (HF_TOKEN and friends)
+
+Put them in `~/.colab-mcp/secrets.env`, one per line:
+
+```
+HF_TOKEN=hf_...
+```
+
+Then ask Claude to set `HF_TOKEN` on the runtime. `set_env` reads the value from that file, so it
+never appears in the chat. Cells, shell commands and jobs all see it. A new runtime needs it set again.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |
@@ -101,11 +115,20 @@ Desktop's own working directory isn't a useful place for notebooks.
 | `COLAB_MCP_DEFAULT_HIGH_RAM` | `false` | Auto-start a High-RAM machine |
 | `COLAB_MCP_EAGER_START` | `false` | Start the default runtime as soon as the server boots (only if already signed in) |
 | `COLAB_MCP_STOP_ON_EXIT` | `false` | Delete the runtime when the server shuts down cleanly |
+| `COLAB_MCP_MAX_WAIT` | `50` | Longest a tool call waits, in seconds. Claude gives up on calls after a few minutes, so keep it low |
 | `COLAB_MCP_LOGIN_TIMEOUT` | `300` | Seconds `login` waits for you in the browser |
 
 By default runtimes are **not** stopped when Claude quits, so your variables survive a restart.
 Colab reclaims idle runtimes on its own. Call `stop_runtime` when you're done with a GPU to stop
 using compute units.
+
+## Limits
+
+- If the server is killed while a cell prints, a second or two of that cell's output can be missing
+  (it says so). Background job logs are complete, because they are written on the runtime.
+- Live compute-unit balance and prices aren't available: Google keeps that API private.
+- Jobs live on the runtime. If Colab reclaims it, they and their files are gone, so save checkpoints
+  and `download_file` what matters.
 
 ## Troubleshooting
 
@@ -120,6 +143,7 @@ kernel state, the last error, and the path of the log file (`~/.colab-mcp/logs/`
 | `[runtime] ... usage limit` / `isn't eligible` | Out of GPU quota, or the GPU needs Pro. Use `accelerator="NONE"` or `list_runtime_types`. |
 | `[runtime] ... maximum number of active runtimes` | Use `list_runtimes` and `stop_runtime` on one. |
 | `[runtime] The runtime was shut down by Colab` | It idled out. `start_runtime` gets a fresh one. |
+| `STILL RUNNING` / `QUEUED` | Not an error. Poll with `wait_for_execution` or `job_status`; don't run it again. |
 | `NOTE: ... drive.mount()` | Features that need the Colab web page (Drive mount, `google.colab.auth`, `input()`) don't work headlessly. Use `upload_file` / `download_file`. |
 
 ## Development
